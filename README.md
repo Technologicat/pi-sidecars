@@ -1,0 +1,110 @@
+# pi-sidecars — small pi extensions, in version control
+
+Personal [pi](https://pi.dev) extensions: the ones that change how pi behaves for *me*, and are too
+small and too opinionated to be a project of their own. Not a fork of anything, not a package — pi
+loads extension files straight from `~/.pi/agent/extensions/`, so installing one is a symlink.
+
+## Why this repo exists
+
+`~/.pi/agent/` is hand-synced between machines for `{AGENTS.md, mcp.json, models.json}`, and
+[pi-xray](https://github.com/Technologicat/pi-xray) covers the session-forensics tools (`pi-ctx`,
+`pi-salvage`, `pi-transcript`, plus its own `ext/ctx.ts`). Extensions were the gap: real code that
+changes over time, living on exactly one machine with no history. Which is how a bug fixed here on
+2026-12-03 would have stayed fixed here, and nowhere else.
+
+Split from pi-xray rather than added to it because pi-xray is a toolkit with a shared reading core —
+CLIs that parse session files — while these are harness behavior with no shared code and no CLI. One
+repo per reason to change.
+
+## Install
+
+```sh
+git clone git@github.com:Technologicat/pi-sidecars.git ~/Documents/koodit/pi-sidecars
+~/Documents/koodit/pi-sidecars/install.sh
+```
+
+Or let `fleet-pull` fetch it (it is in that table), then run `install.sh`.
+
+`install.sh` links every `extensions/*.ts` into `~/.pi/agent/extensions/` and seeds
+`config/*.example` into `$XDG_CONFIG_HOME/pi-sidecars/`. It **never overwrites**: a regular file
+already at a link target is either the same thing installed a different way or a local edit made in
+a hurry, so it reports and exits 1 and lets a human decide. Configs are per-machine and personal for
+the same reason — an existing file may hold someone's timezone.
+
+**Extensions load at process startup.** A running pi will not see a new or updated one until you
+restart it; `/reload` is not enough (pi's `docs/extensions.md`).
+
+## Check
+
+Each extension carries a self-test that runs without pi — Node 23+ strips the types, on 22 add
+`--experimental-strip-types`:
+
+```sh
+node extensions/co-author.ts   # 18 cases
+node extensions/date.ts        #  4 cases
+```
+
+`co-author.ts` mutates the arguments of tool calls, which is the one thing here that can corrupt
+something, so its tests double as a guard: every command it rewrites is handed to `bash -n`
+afterwards, because the real failure mode of a string patch is producing text that no longer parses.
+Its self-test gate matches on the filename, so keep the name.
+
+Typecheck, if you want one:
+
+```sh
+npm install @earendil-works/pi-coding-agent   # for the ExtensionAPI types
+npx tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext extensions/*.ts
+```
+
+## The extensions
+
+### `co-author.ts` — stamp the model that wrote the commit
+
+Appends a `Co-Authored-By:` trailer naming the current model to a `git commit` message, by patching
+the `bash` tool call's arguments before the command runs.
+
+The full why is in the file's header; in short, a git hook cannot do this job. pi exports `PI_*` into
+every shell it spawns, *including* the user's `!` commands, so an env-gated hook would refuse a human
+commit exactly as readily as an agent's — and a hook could not name the model anyway, which is the
+part worth recording. The harness is a tool; the model is the author.
+
+Two properties worth preserving if you edit it. It decides what counts as a commit by looking only at
+executable text — quoted string bodies, heredoc bodies and `#` comments are masked out first, so a
+script that merely *mentions* committing is left alone. And it fails closed: when in doubt it stamps
+nothing, because a missing trailer is cosmetic while injected text in someone's unrelated command is
+corruption of their program.
+
+The display names of models live in a small table in that file, because pi reports only the alias an
+endpoint is served under (`flash-next`) — a label on a LAN port, not the model in it — and the author
+of a commit is the model.
+
+### `date.ts` — the local civil date, in the system prompt
+
+Writes one line into the prompt's `current_date` section:
+
+```
+[date.ts] Today is Thursday, 2026-12-03 (ISO).
+```
+
+ISO field order whatever the locale, weekday spelled out because that is the unit a human reasons in
+("is this a weekend-deadline week?"), and the *local* date rather than UTC — around UTC midnight the
+two differ, and that is exactly when a model gets "yesterday" wrong.
+
+Config at `~/.config/pi-sidecars/date.json` (or `$PI_DATE_CONFIG`):
+
+| key        | default       | meaning                                        |
+| ---------- | ------------- | ---------------------------------------------- |
+| `timeZone` | `UTC`         | IANA zone, e.g. `Europe/Helsinki`              |
+| `locale`   | `en-GB`       | language of the weekday name only              |
+| `label`    | `Today is`    | lead-in phrase; changes how the model is told  |
+
+A missing file is normal on a fresh machine and means the defaults. A file that does not parse, or a
+`timeZone` that does not exist, prints to stderr and falls back to UTC rather than throwing — an
+extension that dies during `before_agent_start` costs the session, and a date in UTC costs one wrong
+answer near midnight. Fail weak, not hard.
+
+The section is rewritten only when the string actually differs, because pi derives a prompt cache key
+from the system prompt; rewriting `current_date` to the identical text on every resume looks like a
+change and drops the cached prefix.
+
+If your harness already reports the date correctly, you don't need this file.

@@ -12,9 +12,18 @@ jobs:
       fail-fast: false
       # Node >= 22.6 for the type stripping that lets `node extensions/co-author.ts` run a .ts file
       # directly. 20 would need a transpile step, which is not worth adding to a two-file repo.
+# Officially supported Node only (nodejs/Release, checked 2026-12-04): 22 and 24 maintenance,
+      # 26 active LTS; 20 is EOL (2026-04-30) and pi's own floor is >= 22.19.0. These legs also settle
+      # the type-stripping question for real: the self-test runs a .ts file directly, which needs
+      # Node's unflagged stripping — every leg here runs it, so the floor is demonstrated, not claimed.
+      # 27 is Current, as an allowed-to-fail canary.
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [22, 24]
+        node: [22, 24, 26]
+        include:
+          - { os: ubuntu-latest, node: 27, canary: true }
+    # The canary (Node Current) may fail without reddening the run; the supported legs must not.
+    continue-on-error: ${{ matrix.canary == true }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -33,6 +42,10 @@ jobs:
       # tested rather than asserted. The bug this caught in the field — an option-offset error that
       # dropped the flag at the end of the line whenever the commit was not near index 0 — was
       # invisible to every short test case, which is why the corpus keeps a long-prefixed shape.
-      - name: Self-test
+      - name: Self-test (co-author)
         shell: bash
         run: node extensions/co-author.ts
+
+      - name: Self-test (date)
+        shell: bash
+        run: node extensions/date.ts

@@ -35,8 +35,8 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, readFileSync, mkdtempSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 type DateConfig = { timeZone: string; locale: string; label: string };
@@ -44,7 +44,7 @@ type DateConfig = { timeZone: string; locale: string; label: string };
 const DEFAULTS: DateConfig = { timeZone: "UTC", locale: "en-GB", label: "Today is" };
 
 /** Where the config lives: $PI_DATE_CONFIG wins, else $XDG_CONFIG_HOME (default ~/.config). */
-function configPath(): string {
+export function configPath(): string {
   const explicit = process.env.PI_DATE_CONFIG;
   if (explicit && explicit.trim()) return explicit;
   const xdg = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
@@ -52,7 +52,7 @@ function configPath(): string {
 }
 
 /** Read the config, falling back to the defaults. Never throws — see the header for why. */
-function loadConfig(path: string): DateConfig {
+export function loadConfig(path: string): DateConfig {
   if (!existsSync(path)) return DEFAULTS;
   let raw: unknown;
   try {
@@ -104,13 +104,29 @@ export function dateSection(now: Date, cfg: DateConfig): string {
   return `[date.ts] ${cfg.label} ${get("weekday")}, ${iso} (ISO).`;
 }
 
+/**
+ * Put the line into the prompt sections — unless it is already exactly there.
+ *
+ * Returns whether it wrote, because that is the part a test has to be able to see. pi derives a
+ * prompt-cache key from the system prompt, so writing the *identical* string is not a no-op: it looks
+ * like a change to the cache and drops the prefix. "Identical means skip" is the whole claim, and a
+ * claim with an observable consequence gets a return value and a test rather than a comment.
+ *
+ * `now` is a parameter for the same reason: the interesting case is the same instant seen twice, and
+ * a clock read inside the function makes that case unstatable.
+ */
+export function applyDateSection(event: any, cfg: DateConfig, now: Date): boolean {
+  const sections = event?.systemPromptOptions?.sections;
+  if (!sections) return false;
+  const text = dateSection(now, cfg);
+  if (sections.current_date === text) return false;
+  sections.current_date = text;
+  return true;
+}
+
 export default function (pi: ExtensionAPI) {
   const cfg = loadConfig(configPath());
-  pi.on("before_agent_start", (event) => {
-    const text = dateSection(new Date(), cfg);
-    if (event.systemPromptOptions.sections.current_date === text) return; // keep the cache key
-    event.systemPromptOptions.sections.current_date = text;
-  });
+  pi.on("before_agent_start", (event) => applyDateSection(event, cfg, new Date()));
 }
 
 /* ---------- self-test ------------------------------------------------------------------------
@@ -145,22 +161,71 @@ function selfTest(): number {
     ],
   ];
 
+  // Cases the formatter cannot show but the extension depends on.
+  const extra: [string, Date, Partial<DateConfig>, string][] = [
+    // Ahead of UTC this time: UTC+14 is already tomorrow while the clock here is still today. The
+    // pair with New York above is the point — a UTC-only read is wrong in both directions, and only
+    // for a couple of hours a day, which is exactly when nobody notices until a meeting is missed.
+    ["Kiritimati, ahead of UTC", new Date("2026-12-03T23:30:00Z"), { timeZone: "Pacific/Kiritimati" },
+      "[date.ts] Today is Friday, 2026-12-04 (ISO)."],
+    // The locale buys the weekday's language and nothing else: field order stays year-month-day.
+    // Note the form: not "torstai" but "torstaina". Finnish puts the weekday in the essive when a
+    // date follows it ("torstaina 3.12." = "on Thursday 3 Dec"), and Intl knows this — so the
+    // sentence the template assembles, "Today is torstaina", is ungrammatical in a way we choose not
+    // to fight: the line is addressed to a model, the date is the load-bearing part, and bending
+    // Intl back to the nominative would mean either a locale-specific lookup table or dropping the
+    // weekday for non-English locales. Recorded because the test would otherwise read like a typo.
+    ["fi-FI weekday (essive form), ISO order kept", new Date("2026-12-03T12:00:00Z"),
+      { timeZone: "Europe/Helsinki", locale: "fi-FI" },
+      "[date.ts] Today is torstaina, 2026-12-03 (ISO)."],
+  ];
+
   let failed = 0;
-  for (const [name, now, over, want] of cases) {
-    const got = dateSection(now, { ...DEFAULTS, ...over });
+  const check = (name: string, got: string | boolean, want: string | boolean) => {
     if (got === want) console.log(`ok    ${name}`);
-    else {
-      failed++;
-      console.log(`FAIL  ${name}\n  want: ${want}\n  got:  ${got}`);
-    }
+    else { failed++; console.log(`FAIL  ${name}\n  want: ${want}\n  got:  ${got}`); }
+  };
+  for (const [name, now, over, want] of [...cases, ...extra]) {
+    check(name, dateSection(now, { ...DEFAULTS, ...over }), want);
   }
 
-  // A zone that does not exist must degrade to UTC with a complaint, not throw at format time.
-  const cfg = loadConfig("/nonexistent/path/date.json");
-  if (cfg.timeZone === "UTC") console.log("ok    missing config falls back to UTC");
-  else { failed++; console.log(`FAIL  missing config gave ${cfg.timeZone}`); }
+  // --- the cache guard: writing the same line twice must write once -------------------------
+  // This is the subtlest logic in the file and it has no visible effect when it works. A write of
+  // identical bytes is what costs the next session its cached prefix, so "identical means skip" is
+  // asserted, not commented.
+  const cfg0 = { ...DEFAULTS, timeZone: "UTC" };
+  const t0 = new Date("2026-12-03T12:00:00Z");
+  const ev: any = { systemPromptOptions: { sections: {} } };
+  check("first start writes", applyDateSection(ev, cfg0, t0), true);
+  check("second start, same day, does NOT write", applyDateSection(ev, cfg0, t0), false);
+  check("the line survives the skipped write", ev.systemPromptOptions.sections.current_date,
+    dateSection(t0, cfg0));
+  check("next day writes again", applyDateSection(ev, cfg0, new Date("2026-12-04T12:00:00Z")), true);
+  check("a missing sections object is survived", applyDateSection({}, cfg0, t0), false);
 
-  console.log(failed === 0 ? `\nall ${cases.length + 1} cases pass` : `\n${failed} FAILED`);
+  // --- config degradation: every failure mode must land on a usable date, never throw ----------
+  // The stderr lines printed while this runs are the extension complaining on purpose.
+  const dir = mkdtempSync(join(tmpdir(), "date-cfg-"));
+  check("missing config falls back to UTC", loadConfig(join(dir, "absent.json")).timeZone, "UTC");
+  writeFileSync(join(dir, "bad.json"), "{ this is not json");
+  check("unparsable config falls back to UTC", loadConfig(join(dir, "bad.json")).timeZone, "UTC");
+  writeFileSync(join(dir, "arr.json"), "[1, 2]");
+  check("non-object config falls back to defaults", loadConfig(join(dir, "arr.json")).timeZone, "UTC");
+  writeFileSync(join(dir, "zone.json"), JSON.stringify({ timeZone: "Mars/Olympus", label: "TODAY:" }));
+  const zoneCfg = loadConfig(join(dir, "zone.json"));
+  check("unknown timeZone degrades to UTC", zoneCfg.timeZone, "UTC");
+  check("...without discarding the rest of the config", zoneCfg.label, "TODAY:");
+  writeFileSync(join(dir, "ok.json"), JSON.stringify({ timeZone: "Europe/Helsinki" }));
+  const prevCfg = process.env.PI_DATE_CONFIG;
+  process.env.PI_DATE_CONFIG = join(dir, "ok.json");
+  try { check("$PI_DATE_CONFIG is honored as the path", configPath(), join(dir, "ok.json")); }
+  finally {
+    if (prevCfg === undefined) delete process.env.PI_DATE_CONFIG;
+    else process.env.PI_DATE_CONFIG = prevCfg;
+  }
+
+  const total = cases.length + extra.length + 11;
+  console.log(failed === 0 ? `\nall ${total} cases pass` : `\n${failed}/${total} FAILED`);
   return failed === 0 ? 0 : 1;
 }
 

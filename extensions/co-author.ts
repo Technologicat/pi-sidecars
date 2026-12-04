@@ -176,7 +176,33 @@ export function argEnd(masked: string, from: number): number {
   // end of the line. That is the bug this comment marks: it shipped, and it stamped nothing, because
   // every test up to then wrote `git commit …` at index 0, where the two offsets coincide.
   const m = re.exec(masked.slice(from, lineEnd));
-  return m ? from + m.index : lineEnd;
+  return m ? redirectStart(masked, from + m.index) : lineEnd;
+}
+
+/** Back up over the file-descriptor digits that belong to a redirection operator at `at`.
+ *
+ *  `>` is a boundary (an argument list ends where its redirect begins) but the *digits in front of it*
+ *  belong to the redirect, not to the arguments: bash attaches a digits-only word to a following
+ *  redirection operator as its fd. Returning the operator's own index therefore inserts between them,
+ *  and `git commit -m x 2>&1` becomes
+ *
+ *      git commit -m x 2 --trailer "Co-Authored-By: ..." >&1
+ *
+ *  which is not a missing stamp but a broken command: git receives a positional argument `2` and dies
+ *  with "pathspec '2' did not match". Found live, exactly that way, on a `… 2>&1 | tail -1` — the most
+ *  ordinary redirect there is, and the reason this file's corpus now contains one of every shape.
+ *
+ *  The `prev` test is bash's rule rather than a guess: the digits count as an fd only as their own word,
+ *  so `commit -m x2>f` keeps `x2` with the argument and the insert stays where it was.
+ */
+export function redirectStart(masked: string, at: number): number {
+  const c = masked[at];
+  // The operators that can carry an fd: >, >>, <, <<, <>, >|, &>, and their >& / <& forms.
+  if (!((c === ">" || c === "<") || (c === "&" && masked[at + 1] === ">"))) return at;
+  let i = at;
+  while (i > 0 && /[0-9]/.test(masked[i - 1])) i--;
+  const prev = i > 0 ? masked[i - 1] : " ";
+  return /[\s;|&()<>]/.test(prev) ? i : at;
 }
 
 /** Does this invocation already carry a `--trailer` naming Co-Authored-By? Approximate by design: the
@@ -348,6 +374,20 @@ body text spanning lines" ${T} && timeout 60 git push -q origin main && echo "PU
 `],
     ["commit after a long single-quoted payload", `echo "${'x'.repeat(400)}" && git commit -m y`,
       `echo "${"x".repeat(400)}" && git commit -m y ${T}`],
+    // Redirects, and specifically the fd digit in front of the operator. `>` ends an argument list, so
+    // it is a boundary — but `2` belongs to `>&1`, and inserting between them hands git a positional
+    // argument: "pathspec '2' did not match". The live failure verbatim, kept because this redirect is
+    // the most ordinary one there is and not one earlier case had any.
+    ["2>&1 keeps its fd", `git commit -m x 2>&1`, `git commit -m x ${T} 2>&1`],
+    ["2>&1 into a pipe", `git commit -m x 2>&1 | tail -1`, `git commit -m x ${T} 2>&1 | tail -1`],
+    ["1>&2 keeps its fd", `git commit -m x 1>&2`, `git commit -m x ${T} 1>&2`],
+    ["bash &> form", `git commit -m x &>/dev/null`, `git commit -m x ${T} &>/dev/null`],
+    ["stdout and stderr, fd on the second", `git commit -m x > /tmp/o 2>&1`, `git commit -m x ${T} > /tmp/o 2>&1`],
+    ["append, both streams, then another command", `git commit -m x >> log 2>&1 && git tag v1`, `git commit -m x ${T} >> log 2>&1 && git tag v1`],
+    // Digits that are NOT an fd stay with their word — bash's rule is that an fd is a digits-only word.
+    ["digits inside an argument are not an fd", `git commit -m x2>f`, `git commit -m x2 ${T} >f`],
+    ["heredoc message, then a redirect", `git commit -q -m "$(cat <<'MSG'\nsubject\n\nbody\nMSG\n)" 2>&1 | tail -1`,
+      `git commit -q -m "$(cat <<'MSG'\nsubject\n\nbody\nMSG\n)" ${T} 2>&1 | tail -1`],
   ];
 
   let failed = 0;
@@ -379,7 +419,9 @@ body text spanning lines" ${T} && timeout 60 git push -q origin main && echo "PU
   // second repository would test nothing and look like it did.
   // `command` may be a function of the repo, for cases whose command has to name the repository it
   // runs in — which is exactly the shape that broke: a `cd`, then staging, then the commit, then more.
+  let gitChecks = 0;   // want() counts itself, so the printed total cannot drift from the corpus
   const want = (name: string, command: string | ((repo: string) => string), prepare?: (repo: string) => void, expect = 1) => {
+    gitChecks++;
     const repo = scratchRepo();
     prepare?.(repo);
     const r = trailersAfter(repo, patch(typeof command === "function" ? command(repo) : command));
@@ -402,8 +444,17 @@ body text spanning lines" ${T} && timeout 60 git push -q origin main && echo "PU
   // neither the first thing on the line nor the last. Asserted at git level, because that is the
   // only level where "the flag drifted to the end of the line" shows up as a missing author.
   want("cd + add + commit + push + echo", (repo) => `cd ${repo} && git add -A && git commit -q -m "subject" && git status --short && echo DONE`);
+  // The command that actually broke a live commit. At this level it is not a subtle placement problem:
+  // git exits with "pathspec '2' did not match", makes no commit, and the count comes back 0. The
+  // placement corpus could not see that, which is the whole argument for running both layers.
+  want("2>&1 does not break the commit", `git commit -m "subject" 2>&1 | tail -1`);
+  want("cd + commit, both streams to /dev/null", (repo) =>
+    `cd ${repo} && git add -A && git commit -q -m "subject" > /dev/null 2>&1`);
+  want("stderr into stdout, message from a file", (repo) => `git commit -F msg.txt 2>&1 | cat`,
+    (repo) => writeFileSync(join(repo, "msg.txt"), "subject\n\nbody\n"));
 
-  console.log(failed === 0 ? `\nall ${cases.length + 5} cases pass` : `\n${failed} FAILED`);
+  console.log(failed === 0 ? `\nall ${cases.length + gitChecks} cases pass (${cases.length} placement, ${gitChecks} git)`:
+    `\n${failed} of ${cases.length + gitChecks} FAILED`);
   return failed === 0 ? 0 : 1;
 }
 

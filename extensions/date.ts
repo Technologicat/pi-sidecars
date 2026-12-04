@@ -15,6 +15,15 @@
  * is there because it is the thing a human reasons with on a Monday ("is this a weekend-deadline
  * week?"), and it is free once the date is computed.
  *
+ * FINNISH, specifically, since it is a locale someone will set and where the standards diverge from
+ * usage in two ways that matter here. (1) The weekday goes in the **nominative** — see `dateSection`,
+ * which formats it apart from the date to get it. (2) The time separator is a **colon**: "14.30" is
+ * what the SFS recommendation gives and what desktop environments print, but it is a dead letter in
+ * the language — colon-only in ordinary writing and speech, and every digital clock and watch in the
+ * country reads "14:30". So nothing here chases the dotted form, and a future reader who spots a
+ * "non-standard" colon should read it as deliberate. (The dotted *date*, 3.12.2026, is genuinely
+ * standard and in use; we print ISO anyway, for the reasons above.)
+ *
  * CONFIG — `~/.config/pi-sidecars/date.json`, or `$PI_DATE_CONFIG`
  *     { "timeZone": "Europe/Helsinki", "locale": "en-GB", "label": "Today is" }
  *
@@ -90,18 +99,49 @@ export function loadConfig(path: string): DateConfig {
  * Built with formatToParts rather than format() so the order stays year-month-day regardless of
  * what the locale thinks a date should look like - `locale` is here for the weekday's language, not
  * for punctuation or field order.
+ *
+ * Weekday and date are formatted in SEPARATE calls, and not for tidiness: in Finnish the two are
+ * different grammatical contexts, and asking for both in one pattern picks the wrong one.
+ *
+ * CLDR/ICU carries two weekday forms - standalone (`c`, nominative) and attached-to-a-date (`E`), and
+ * for Finnish the attached form is the essive. Measured on ICU 78.3, fi-FI:
+ *
+ *     { weekday + day + month + year, numeric }   -> "torstaina 3.12.2026"      essive
+ *     { weekday + day + month(long) + year }      -> "torstaina 3. joulukuuta"  essive
+ *     { weekday alone }                           -> "torstai"                  nominative
+ *     dateStyle: "full"                           -> "torstai 3. joulukuuta"    nominative
+ *     dateStyle: "medium"                         -> "3.12.2026"                (no weekday)
+ *
+ * Note that `dateStyle: "full"` stays nominative *with* a date attached: CLDR's fi full pattern uses
+ * the standalone `c`, while the explicit-field request composes an attached-context `E` pattern. So
+ * the trigger is not "a date is present" but which context the request lands in - and the register the
+ * attached form encodes is the place-date line of a letter or a signed document: "Tampereella,
+ * perjantaina 4. 12. 2026". That is a real Finnish convention and the data is faithful to it; it is
+ * simply not this line's register. "Today is Thursday" answers "what day is it?", which takes the
+ * nominative, and the essive there reads like a letter header that lost its addressee.
+ *
+ * Intl's options API has no knob for "standalone, but with a date" - the context is inferred from the
+ * fields - so the fix is to ask for the weekday by itself, which is always standalone and therefore
+ * correct in every locale. Of en-GB, de-DE, sv-SE and ja-JP none inflects the weekday at all, which is
+ * why this is invisible to most of the data: Finnish inflects because it inflects, and it is the one
+ * sampled locale where the choice of pattern shows up as a grammar error.
+ *
+ * (timeZone rides on both calls because a weekday, like a date, belongs to a zone - the Kiritimati
+ * case would otherwise print Friday's date over Thursday's weekday.)
  */
 export function dateSection(now: Date, cfg: DateConfig): string {
+  const weekday = new Intl.DateTimeFormat(cfg.locale, { timeZone: cfg.timeZone, weekday: "long" })
+    .formatToParts(now)
+    .find((p) => p.type === "weekday")?.value ?? "??";
   const parts = new Intl.DateTimeFormat(cfg.locale, {
     timeZone: cfg.timeZone,
-    weekday: "long",
     day: "2-digit",
     month: "2-digit",
     year: "numeric",
   }).formatToParts(now);
   const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "??";
   const iso = `${get("year")}-${get("month")}-${get("day")}`;
-  return `[date.ts] ${cfg.label} ${get("weekday")}, ${iso} (ISO).`;
+  return `[date.ts] ${cfg.label} ${weekday}, ${iso} (ISO).`;
 }
 
 /**
@@ -168,16 +208,14 @@ function selfTest(): number {
     // for a couple of hours a day, which is exactly when nobody notices until a meeting is missed.
     ["Kiritimati, ahead of UTC", new Date("2026-12-03T23:30:00Z"), { timeZone: "Pacific/Kiritimati" },
       "[date.ts] Today is Friday, 2026-12-04 (ISO)."],
-    // The locale buys the weekday's language and nothing else: field order stays year-month-day.
-    // Note the form: not "torstai" but "torstaina". Finnish puts the weekday in the essive when a
-    // date follows it ("torstaina 3.12." = "on Thursday 3 Dec"), and Intl knows this — so the
-    // sentence the template assembles, "Today is torstaina", is ungrammatical in a way we choose not
-    // to fight: the line is addressed to a model, the date is the load-bearing part, and bending
-    // Intl back to the nominative would mean either a locale-specific lookup table or dropping the
-    // weekday for non-English locales. Recorded because the test would otherwise read like a typo.
-    ["fi-FI weekday (essive form), ISO order kept", new Date("2026-12-03T12:00:00Z"),
+    // The locale buys the weekday's language and nothing else: field order stays year-month-day, and
+    // the weekday stays in the nominative. Pinned because Intl would inflect it — weekday+date in one
+    // fi-FI pattern yields "torstaina", the essive, which is the form for an event on that day and the
+    // wrong answer to "what day is it?". Formatting the two separately is the fix, and this test is
+    // what keeps the fix from being "tidied" back into one call.
+    ["fi-FI weekday stays nominative, ISO order kept", new Date("2026-12-03T12:00:00Z"),
       { timeZone: "Europe/Helsinki", locale: "fi-FI" },
-      "[date.ts] Today is torstaina, 2026-12-03 (ISO)."],
+      "[date.ts] Today is torstai, 2026-12-03 (ISO)."],
   ];
 
   let failed = 0;

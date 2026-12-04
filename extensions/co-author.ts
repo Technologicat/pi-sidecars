@@ -141,16 +141,23 @@ export function maskData(cmd: string): string {
 }
 
 /** Position of the last `git ... commit` in executable code (pass the mask), or -1. */
+export function commitTokens(masked: string): number[] {
+  const re = /\bgit\b[^\n;|&]*\bcommit\b/g;
+  const out: number[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(masked)) !== null) out.push(m.index);
+  return out;
+}
+
+/** The last one — kept as its own name because the trigger question ("is this a commit at all?")
+ *  and the patching question ("which commits need a stamp?") are different, and collapsing them is
+ *  exactly the defect described in `patchCommitCommand`. */
 export function commitToken(masked: string): number {
   // The character class is the whole trick: `git` and `commit` must be in the SAME command, with no
   // separator between them. `git add -A && git commit -m x` otherwise matches from the first `git`,
   // and the returned index then belongs to `git add` — so the flag lands there, and `git add` has no
   // --trailer. Excluding ; | & (and newlines) makes the match start at the git that owns the commit.
-  const re = /\bgit\b[^\n;|&]*\bcommit\b/g;
-  let found = -1;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(masked)) !== null) found = m.index;
-  return found;
+  return commitTokens(masked).at(-1) ?? -1;
 }
 
 /**
@@ -218,17 +225,24 @@ function hasCoAuthorTrailer(cmd: string, from: number, to: number): boolean {
  */
 export function patchCommitCommand(cmd: string, modelName: string): string | null {
   const mask = maskData(cmd);
-  const at = commitToken(mask);
-  if (at < 0) return null;                 // not a commit — or prose about one, which is the same thing
-  const end = argEnd(mask, at);
-  if (hasCoAuthorTrailer(cmd, at, end)) return null;
-
+  const spots = commitTokens(mask);
+  if (spots.length === 0) return null;     // not a commit — or prose about one, which is the same thing
   const flag = `--trailer "Co-Authored-By: ${modelName} <${TRAILER_EMAIL}>"`;
-  const before = cmd.slice(0, end);
-  const after = cmd.slice(end);
-  const lead = /[\s(]$/.test(before) || before.length === 0 ? "" : " ";
-  const tail = after.length === 0 || /^[\s)]/.test(after) ? "" : " ";
-  return before + lead + flag + tail + after;
+  let out = cmd;
+
+  // Right-to-left, so every still-unpatched offset refers to text that has not moved. Spans are
+  // disjoint by construction: two `git … commit` matches in one command are separated by a `&&`, `;`
+  // or newline (the class in commitTokens excludes them), and prose mentions are masked away.
+  for (const at of spots.slice().reverse()) {
+    const end = argEnd(mask, at);
+    if (hasCoAuthorTrailer(cmd, at, end)) continue;
+    const before = out.slice(0, end);
+    const after = out.slice(end);          // starts at the same original byte: inserts so far are all later
+    const lead = /[\s(]$/.test(before) || before.length === 0 ? "" : " ";
+    const tail = after.length === 0 || /^[\s)]/.test(after) ? "" : " ";
+    out = before + lead + flag + tail + after;
+  }
+  return out === cmd ? null : out;
 }
 
 /** Human-readable names for the models this fleet runs.
@@ -321,6 +335,12 @@ function trailersAfter(repo: string, command: string): { count: number; err: str
   return { count: (body.match(/Co-Authored-By:/g) ?? []).length, err: "" };
 }
 
+/** Trailers across EVERY commit in the repo — the multi-commit case needs more than a HEAD check. */
+function trailersInRepo(repo: string): number {
+  const body = execFileSync("git", ["-C", repo, "log", "--format=%B"], { encoding: "utf8" });
+  return (body.match(/Co-Authored-By:/g) ?? []).length;
+}
+
 function selfTest(): number {
   const M = "Test Model 1.0";
   const T = `--trailer "Co-Authored-By: ${M} <${TRAILER_EMAIL}>"`;
@@ -386,6 +406,16 @@ body text spanning lines" ${T} && timeout 60 git push -q origin main && echo "PU
     ["append, both streams, then another command", `git commit -m x >> log 2>&1 && git tag v1`, `git commit -m x ${T} >> log 2>&1 && git tag v1`],
     // Digits that are NOT an fd stay with their word — bash's rule is that an fd is a digits-only word.
     ["digits inside an argument are not an fd", `git commit -m x2>f`, `git commit -m x2 ${T} >f`],
+    // Several commits in one bash call. Found by accident, while testing something else: a script
+    // that seeds a repo, commits, and commits again stamped only the LAST one — the trigger scanned
+    // every match and then kept only the last. A silently unstamped commit is the exact failure this
+    // whole extension exists to prevent.
+    ["two commits, && chained", `git commit -m a && git commit -m b`,
+      `git commit -m a ${T} && git commit -m b ${T}`],
+    ["two commits, newline separated", `git commit -m a\ngit commit -F m.txt`,
+      `git commit -m a ${T}\ngit commit -F m.txt ${T}`],
+    ["three, one already stamped", `git commit -m a && git commit -m b --trailer "Co-Authored-By: Other <x@y>" && git commit -m c`,
+      `git commit -m a ${T} && git commit -m b --trailer "Co-Authored-By: Other <x@y>" && git commit -m c ${T}`],
     ["heredoc message, then a redirect", `git commit -q -m "$(cat <<'MSG'\nsubject\n\nbody\nMSG\n)" 2>&1 | tail -1`,
       `git commit -q -m "$(cat <<'MSG'\nsubject\n\nbody\nMSG\n)" ${T} 2>&1 | tail -1`],
   ];
@@ -452,6 +482,19 @@ body text spanning lines" ${T} && timeout 60 git push -q origin main && echo "PU
     `cd ${repo} && git add -A && git commit -q -m "subject" > /dev/null 2>&1`);
   want("stderr into stdout, message from a file", (repo) => `git commit -F msg.txt 2>&1 | cat`,
     (repo) => writeFileSync(join(repo, "msg.txt"), "subject\n\nbody\n"));
+  // Every commit in a multi-commit script must be stamped, not just the one the scanner happened to
+  // return. Checked across the log because HEAD alone would pass on the broken behaviour.
+  {
+    const repo = scratchRepo();
+    const cmd = patch(`git commit -q -m "one" && printf 'two\n' > f && git add -A && git commit -q -m "two"`);
+    let err = "";
+    try { execFileSync("bash", ["-c", cmd], { cwd: repo, stdio: "pipe", env: process.env }); }
+    catch (e: any) { err = String(e?.stderr ?? e).slice(0, 160); }
+    const n = trailersInRepo(repo);   // scratchRepo's seed commit carries none
+    gitChecks++;
+    if (n === 2) console.log(`ok    git: both commits stamped (2 trailers)`);
+    else { failed++; console.log(`FAIL  git: both commits stamped — expected 2 trailers, got ${n}  ${err}`); }
+  }
 
   console.log(failed === 0 ? `\nall ${cases.length + gitChecks} cases pass (${cases.length} placement, ${gitChecks} git)`:
     `\n${failed} of ${cases.length + gitChecks} FAILED`);

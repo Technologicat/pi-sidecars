@@ -74,6 +74,12 @@ script that merely *mentions* committing is left alone. And it fails closed: whe
 nothing, because a missing trailer is cosmetic while injected text in someone's unrelated command is
 corruption of their program.
 
+One limit, recorded rather than hidden: the message has to be somewhere the extension can find it —
+`-m`/`--message` or a heredoc today, so `git commit -F FILE` lands **unattributed** (pi-xray `6525745`
+is one). The fix is `git commit --trailer`, which widens coverage to every message source *and*
+deletes the parser, and which git dedups against a trailer that is already there; it is filed in
+`DEFERRED.md` with that safety check already done.
+
 The display names of models live in a small table in that file, because pi reports only the alias an
 endpoint is served under (`flash-next`) — a label on a LAN port, not the model in it — and the author
 of a commit is the model.

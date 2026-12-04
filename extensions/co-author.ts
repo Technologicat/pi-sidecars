@@ -12,47 +12,59 @@
  * read before the command runs. Nothing is installed into git, and a human typing `git commit` in
  * their own terminal is never touched, because no pi event is involved.
  *
- * WHAT IT DOES
- * Appends a trailer block to a `git commit` message, when it can find the message:
+ * WHAT IT DOES  (rewritten 2026-12-04; the rewrite is mostly deletions)
+ * It appends
  *
- *     Co-Authored-By: Qwen 3.8 Flash Next <noreply@localhost>
+ *     --trailer "Co-Authored-By: Qwen 3.8 Flash Next <noreply@localhost>"
  *
- * Recognized message sources: a `-m`/`--message` argument (single- or double-quoted, escapes
- * honored, the **last** one — which is where git puts the body), and a heredoc (`<<MSG`, `<<'MSG'`,
- * `<<-MSG`), into which the trailer is inserted before the terminator, after a blank line so the
- * trailer block stays a trailer block. That separation is git's own convention, and `interpret-
- * trailers` and GitHub both require it: a trailer glued to the last body line is just prose.
+ * to the `git commit` invocation in a bash command, and lets **git** place the trailer.
  *
- * WHAT COUNTS AS "A COMMIT"
- * Only text the shell would execute. The command is masked before the trigger test - quoted string
- * bodies, heredoc bodies and `#` comments replaced with spaces of the same width, so indices stay
- * valid for the patch step - and the test runs on the mask. Without this, *prose about* committing
- * fires it: a `python3 - <<'PY'` payload containing the line "...`.git/info/exclude` - never commit
- * it" matched `\bgit\b...\bcommit\b`, and a trailer was injected into someone's Python script.
- * Selection is positional as well as textual: the message patched belongs to the *last* `git ... commit`
- * in code, so the `-m` or heredoc must follow that token. The first heredoc anywhere in the command
- * is not it - chained commands have several, and picking by order of appearance is picking by
- * accident.
+ * It used to find the message text and insert the trailer block into it — inside the quotes of the
+ * last `-m`, or before a heredoc's terminator, after a blank line so the trailer block stayed a
+ * trailer block. That worked, and to work it needed a quote scanner, a shell-data mask, a positional
+ * rule for which heredoc belonged to which commit, and a corpus proving the patched string still
+ * parses. It also left entire message sources unattributed, because there is no message text in the
+ * command to edit: `-F FILE`, `--amend --no-edit`, an editor. pi-xray `6525745` is one of those
+ * commits, and finding it is what prompted this change.
  *
- * Left alone, deliberately: `--amend --no-edit` and `-F <file>` (no message in the command to
- * patch), a message that already carries any `Co-Authored-By:` trailer (idempotence), and
- * everything that is not a commit.
+ * `git commit --trailer` (git ≥ 2.22; the fleet is on 2.34.1) hands the job to `interpret-trailers`,
+ * which does the part we hand-rolled — the blank line, the position below the existing trailers — and
+ * **does not duplicate** a trailer that is already present. Verified on 2026-12-04 rather than
+ * assumed, because a naive dedup check is exactly where a double stamp would hide. So coverage went
+ * from "the message shapes we recognized" to "every way git can be told to commit", and the parser
+ * went with it. The remaining work here is the part git cannot do for us: knowing which command is a
+ * commit, and where its arguments end.
+ *
+ * WHAT STILL HAS TO BE DONE HERE
+ * - **"Is this a commit?" is answered on masked text.** Quoted bodies, heredoc bodies and `#`
+ *   comments are blanked first, so prose *about* committing cannot fire it. The mask is not
+ *   ornament: before it existed, a `python3 - <<'PY'` payload whose *string* said "never commit it"
+ *   got a trailer injected into someone's Python script.
+ * - **"Which invocation?"** The last `git … commit` in code. The flag goes at the end of *that*
+ *   invocation's argument list, not at the end of the shell line: the scan stops at an unquoted `&&`,
+ *   `||`, `;`, `|`, `&`, `<<`, or a real newline. `git commit -m x && git push` must not turn into
+ *   `git commit -m x && git push --trailer …`.
+ * - **Idempotence at the command level.** If that invocation already passes a `--trailer` naming
+ *   `Co-Authored-By`, nothing is added. (A trailer in the *message* is git's business — it dedups.)
  *
  * KNOWN LIMITS (deliberate, not oversights)
  * - Masking is approximate: an unquoted `#` masks the rest of its line, so a commit token written
- *   after one is missed. The error direction is chosen on purpose - masking can only *lose* a stamp,
- *   never invent one, and a missing trailer is cosmetic while a trailer injected into an unrelated
- *   payload corrupts someone's program text.
- * - Chained commits in one command (`git commit -m a && git commit -m b`): only the last `-m` is
- *   stamped. Patching several would mean tracking which message belongs to which invocation, and
- *   nobody writes commits that way.
- * - No re-validation is performed by pi after a mutation, so the patch logic stays string-local:
- *   it inserts text inside an existing quoted region or before a heredoc terminator, and never
- *   rewrites the command's structure.
+ *   after one is missed. The error direction is chosen on purpose — masking can only *lose* a stamp,
+ *   never invent one, and a missing trailer is cosmetic while injected text in someone's unrelated
+ *   command is corruption of their program.
+ * - `git commit -c` / an interactive editor: `--trailer` applies after the message is edited, so this
+ *   should stamp; untested because an interactive editor cannot be driven from here. The failure mode
+ *   is a missing trailer, never a broken command.
+ * - Chained commits in one command: only the last invocation is stamped, as before.
+ * - Requires git ≥ 2.22. On an older git the commit *fails loudly* with an unknown-option error,
+ *   which is the acceptable direction: visible, and impossible to mistake for "committed, uncredited".
  * - Requires a pi restart to load (extensions are read at startup).
  */
 
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const TRAILER_EMAIL = "noreply@localhost";
@@ -70,31 +82,29 @@ function closingQuote(cmd: string, open: number): number {
   return -1;
 }
 
-/** Index of the last `-m` / `--message` flag whose argument is a quoted string at or after `from`.
- *  `from` is the commit token, so a `-m` belonging to an earlier command in the same shell line
- *  cannot be mistaken for this commit's message. Returns -1 when there is none. */
-function lastMessageFlag(cmd: string, from: number): number {
-  const re = /(?:^|[\s;&(])(-m|--message)[ \t]+(["'])/g;
-  let found = -1;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(cmd)) !== null) {
-    const quoteAt = m.index + m[0].length - 1;
-    if (quoteAt >= from && closingQuote(cmd, quoteAt) > 0) found = quoteAt;
-  }
-  return found;
-}
-
-/** Copy of `cmd` with everything the shell treats as data rather than code replaced by spaces:
- *  quoted string bodies, heredoc bodies (terminator line included) and `#` comments. Width is
- *  preserved, so an index into the mask is an index into the original - which is the point: the
- *  trigger test must not see prose, but the patch step still needs real offsets.
+/** Placeholder written where a newline lives *inside data* (a quoted body, a heredoc body).
  *
- *  A scanner, not a parser: `$'...'`, nesting inside `$( )`, and `#` only at a word boundary are
- *  not modelled. Every approximation errs toward masking more, which can only skip a stamp. */
+ *  Blanking those to spaces would be wrong in the one place where it matters: `git commit -m "subject
+ *  <newline>body"` is a two-line message, and if its interior newline survived into the mask, the
+ *  "where do this invocation's arguments end" scan would stop at it and try to insert the flag in the
+ *  middle of someone's quoted message. A distinct one-character filler keeps the width — so a mask
+ *  index is still an index into the command — while leaving only real line breaks in the mask. */
+const DATA_NEWLINE = "\u0001";
+
+/** Copy of `cmd` with everything the shell treats as data rather than code replaced: quoted string
+ *  bodies and heredoc bodies (terminator line included) blanked, `#` comments blanked, and newlines
+ *  inside data turned into `DATA_NEWLINE`. Width is preserved, so an index into the mask is an index
+ *  into the original — which is the point: the trigger test and the argument-scan must not see prose,
+ *  but both need real offsets.
+ *
+ *  A scanner, not a parser: `$'...'`, nesting inside `$( )`, and `#` only at a word boundary are not
+ *  modelled. Every approximation errs toward masking more, which can only skip a stamp. */
 function maskData(cmd: string): string {
   const out = cmd.split("");
   const blank = (from: number, to: number) => {
-    for (let i = Math.max(from, 0); i < Math.min(to, out.length); i++) if (out[i] !== "\n") out[i] = " ";
+    for (let i = Math.max(from, 0); i < Math.min(to, out.length); i++) {
+      out[i] = out[i] === "\n" ? DATA_NEWLINE : " ";
+    }
   };
   const HD = /^<<-?[ \t]*(['"]?)([A-Za-z_][A-Za-z_0-9]*)\1/;
   let i = 0;
@@ -139,57 +149,52 @@ function commitToken(masked: string): number {
   return found;
 }
 
-/** Locate a heredoc terminator that sits on its own line after the body, for the first heredoc
- *  opened at or after `from` - the commit's own stdin, not an earlier command's. */
-function heredocInsertPoint(cmd: string, from: number): { index: number; eol: string } | null {
-  const HD = /<<-?[ \t]*(['"]?)([A-Za-z_][A-Za-z_0-9]*)\1/g;
-  HD.lastIndex = from;
-  const open = HD.exec(cmd);
-  if (!open) return null;
-  const term = open[2];
-  // Terminator: own line, optional leading tabs (<<- strips tabs), optional trailing space.
-  const close = new RegExp(`\\n([ \\t]*)${term}[ \\t]*(\\n|$)`).exec(cmd.slice(open.index + open[0].length));
-  if (!close) return null;
-  const abs = open.index + open[0].length + close.index + 1; // just after the "\n"
-  return { index: abs, eol: "" };
+/**
+ * Where this commit invocation's arguments end — the index to insert at, on masked text.
+ *
+ * Scanning forward from the `git` token, the invocation stops at the first command separator
+ * (`&&`, `||`, `;`, `|`, `&`), at a heredoc redirect (`<<`: its body is data, and an option after it
+ * would read as body text to a human even where git accepts it), or at a real newline. Newlines that
+ * came from inside quoted data are `DATA_NEWLINE` by now and therefore cannot cut the scan — which is
+ * the whole reason that placeholder exists.
+ */
+function argEnd(masked: string, from: number): number {
+  const lineEnd = (() => {
+    const nl = masked.indexOf("\n", from);
+    return nl < 0 ? masked.length : nl;
+  })();
+  // `)` and `>` are boundaries too, and the subshell one is not academic: `(git commit -m x)` would
+  // otherwise get the flag appended *after* the closing paren, where it belongs to no git at all.
+  const re = /&&|\|\||[;|&)>]|<</g;
+  re.lastIndex = from;
+  const m = re.exec(masked.slice(from, lineEnd));
+  return m ? from + m.index : lineEnd;
+}
+
+/** Does this invocation already carry a `--trailer` naming Co-Authored-By? Approximate by design: the
+ *  span is one command's arguments, and the only consequence of a false positive is that we add
+ *  nothing while git's own dedup handles the message. */
+function hasCoAuthorTrailer(cmd: string, from: number, to: number): boolean {
+  return /--trailer[^\n]*Co-Authored-By/i.test(cmd.slice(from, to));
 }
 
 /**
  * The whole job, kept pure so it is testable without a running pi.
- * Returns the (possibly patched) command, or null when there is nothing to do.
+ * Returns the patched command, or null when there is nothing to do.
  */
 export function patchCommitCommand(cmd: string, modelName: string): string | null {
-  // Trigger on code only: a heredoc body that happens to discuss git commit is data, and so is any
-  // quoted message. Masking is what keeps this out of programs it was never aimed at.
-  const at = commitToken(maskData(cmd));
-  if (at < 0) return null;
-  if (/Co-Authored-By:/i.test(cmd)) return null;
+  const mask = maskData(cmd);
+  const at = commitToken(mask);
+  if (at < 0) return null;                 // not a commit — or prose about one, which is the same thing
+  const end = argEnd(mask, at);
+  if (hasCoAuthorTrailer(cmd, at, end)) return null;
 
-  const trailer = `Co-Authored-By: ${modelName} <${TRAILER_EMAIL}>`;
-
-  // 1. A -m argument of *this* commit. Append inside its quotes, after a blank line so the trailer
-  //    block is separated from the body.
-  const msg = lastMessageFlag(cmd, at);
-  if (msg >= 0) {
-    const end = closingQuote(cmd, msg);
-    const body = cmd.slice(msg + 1, end);
-    const sep = body.length === 0 || body.endsWith("\n") ? "" : "\n\n";
-    return cmd.slice(0, end) + sep + trailer + cmd.slice(end);
-  }
-
-  // 2. The commit's heredoc: insert before its terminator with exactly one blank line between the
-  //    body and the trailer. Without that blank line git reads the trailer as the tail of the last
-  //    paragraph and GitHub renders nothing - which is how six commits shipped this session.
-  const hd = heredocInsertPoint(cmd, at);
-  if (hd) {
-    const before = cmd.slice(0, hd.index);
-    const after = cmd.slice(hd.index);
-    const sep = /\n[ \t]*\n$/.test(before) ? "" : /\n$/.test(before) ? "\n" : "\n\n";
-    return before + sep + trailer + "\n" + after;
-  }
-
-  // 3. -F <file>, --amend --no-edit, an editor session: no message to patch. Leave it.
-  return null;
+  const flag = `--trailer "Co-Authored-By: ${modelName} <${TRAILER_EMAIL}>"`;
+  const before = cmd.slice(0, end);
+  const after = cmd.slice(end);
+  const lead = /[\s(]$/.test(before) || before.length === 0 ? "" : " ";
+  const tail = after.length === 0 || /^[\s)]/.test(after) ? "" : " ";
+  return before + lead + flag + tail + after;
 }
 
 /** Human-readable names for the models this fleet runs.
@@ -231,43 +236,77 @@ export default function (pi: ExtensionAPI) {
 
 /* ---------- self-test -----------------------------------------------------------
 
-   Run with `node ~/.pi/agent/extensions/co-author.ts`. Extensions cannot be exercised inside the
-   session that is writing them (pi loads them at startup), so the logic is tested here instead of
-   live — and each patched command is handed to `bash -n` afterwards, because the real failure mode
-   of a string patch is producing something that no longer parses. Keep the file type-only-imported
-   so this stays runnable without resolving pi's package.
+   Run with `node ~/.pi/agent/extensions/co-author.ts`.
+
+   Two layers, because the two failure modes are different:
+
+   1. **Placement.** The flag must land inside the commit invocation and nowhere else. Checked against
+      expected strings, and every patched command is handed to `bash -n` — the real hazard of a string
+      edit is producing something that no longer parses.
+   2. **Outcome.** The trailer must actually reach the commit, in exactly one copy. Checked by running
+      the patched command with bash in a scratch repo and reading `git log`. This is the layer that the
+      old design could not have: it asserted what the *text* looked like, and a message shape it did
+      not recognize simply went unattributed, quietly, until someone looked at a commit (`-F`, pi-xray
+      6525745) and found no author in it. Text-level tests cannot see a missing stamp.
+
+   Keep the pi import type-only so this file stays runnable without resolving pi's package.
    -------------------------------------------------------------------------------- */
+
+/** A scratch repo with one commit staged for action; caller runs commands with cwd = repo. */
+function scratchRepo(): string {
+  const repo = mkdtempSync(join(tmpdir(), "co-author-test-"));
+  const g = (args: string[]) =>
+    execFileSync("git", ["-C", repo, ...args], { stdio: "pipe", env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+  g(["init", "-q", "."]);
+  g(["config", "user.email", "tester@example.invalid"]);
+  g(["config", "user.name", "Tester"]);
+  writeFileSync(join(repo, "f.txt"), "content\n");
+  g(["add", "f.txt"]);
+  return repo;
+}
+
+/** Run a command in the scratch repo and report how many Co-Authored-By trailers the new HEAD has. */
+function trailersAfter(repo: string, command: string): { count: number; err: string } {
+  try {
+    execFileSync("bash", ["-c", command], { cwd: repo, stdio: "pipe", env: process.env });
+  } catch (e: any) {
+    return { count: -1, err: String(e?.stderr ?? e?.message ?? e).slice(0, 200) };
+  }
+  const body = execFileSync("git", ["-C", repo, "log", "-1", "--format=%B"], { encoding: "utf8" });
+  return { count: (body.match(/Co-Authored-By:/g) ?? []).length, err: "" };
+}
 
 function selfTest(): number {
   const M = "Test Model 1.0";
-  const T = `Co-Authored-By: ${M} <${TRAILER_EMAIL}>`;
+  const T = `--trailer "Co-Authored-By: ${M} <${TRAILER_EMAIL}>"`;
   const cases: [string, string, string | null][] = [
-    ["plain -m", `git commit -m "Fix the thing"`, `git commit -m "Fix the thing\n\n${T}"`],
-    ["single-quoted -m", `git commit -m 'Fix it'`, `git commit -m 'Fix it\n\n${T}'`],
-    ["escaped quotes inside", `git commit -m "say \\"hi\\""`, `git commit -m "say \\"hi\\"\n\n${T}"`],
-    ["two -m: stamp the last", `git commit -m "Title" -m "Body"`,
-      `git commit -m "Title" -m "Body\n\n${T}"`],
-    ["heredoc -F -", `git commit -q -F - <<'MSG'\nsubject line\nbody\nMSG\n`,
-      `git commit -q -F - <<'MSG'\nsubject line\nbody\n\n${T}\nMSG\n`],
-    ["heredoc already ends blank", `git commit -q -F - <<'MSG'\nbody\n\nMSG\n`,
-      `git commit -q -F - <<'MSG'\nbody\n\n${T}\nMSG\n`],
-    // The regression that started this: prose about committing, inside a heredoc, in a command that
-    // never commits anything. Data must not trigger the patcher.
-    ["heredoc prose about git commit", `python3 - <<'PY'\ns = "excluded via .git/info/exclude - never commit it"\nprint(s)\nPY\n`, null],
-    ["quoted prose about git commit", `grep -n "do not commit" README.md`, null],
-    ["comment mentioning git commit", `ls # before you git commit something\n`, null],
-    // Positional selection: two heredocs in one command, and only the commit's own gets stamped.
-    ["payload heredoc, then commit", `python3 - <<'PY'\nprint(1)\nPY\ngit commit -q -F - <<'MSG'\nsubj\nMSG\n`,
-      `python3 - <<'PY'\nprint(1)\nPY\ngit commit -q -F - <<'MSG'\nsubj\n\n${T}\nMSG\n`],
-    ["empty -m gets no blank line", `git commit -m ""`, `git commit -m "${T}"`],
-    ["already stamped", `git commit -m "x\n\nCo-Authored-By: Someone <a@b>"`, null],
+    // --- placement: the flag joins the commit's own argument list ---
+    ["-m", `git commit -m "Fix the thing"`, `git commit -m "Fix the thing" ${T}`],
+    ["single-quoted -m", `git commit -m 'Fix it'`, `git commit -m 'Fix it' ${T}`],
+    ["message spanning lines", `git commit -m "subject\n\nbody"`, `git commit -m "subject\n\nbody" ${T}`],
+    ["-q before -m", `git commit -q -m "x"`, `git commit -q -m "x" ${T}`],
+    ["git -C path commit", `git -C /tmp/repo commit -m "x"`, `git -C /tmp/repo commit -m "x" ${T}`],
+    ["-F file: the shape that used to be missed", `git commit -F msg.txt`, `git commit -F msg.txt ${T}`],
+    ["--amend --no-edit: also new", `git commit --amend --no-edit`, `git commit --amend --no-edit ${T}`],
+    ["editor commit, no message at all", `git commit`, `git commit ${T}`],
+    ["heredoc: flag goes BEFORE the redirect", `git commit -q -F - <<'MSG'\nsubj\nMSG\n`,
+      `git commit -q -F - ${T} <<'MSG'\nsubj\nMSG\n`],
+    ["chained: stop before &&", `git commit -m "x" && git push`, `git commit -m "x" ${T} && git push`],
+    ["chained: only the last commit", `npm test && git commit -m "x"`, `npm test && git commit -m "x" ${T}`],
+    ["pipeline after commit", `git commit -m x | cat`, `git commit -m x ${T} | cat`],
+    ["subshell: flag stays inside", `(git commit -m x)`, `(git commit -m x ${T})`],
+    ["redirect after commit", `git commit -m x > /dev/null`, `git commit -m x ${T} > /dev/null`],
+    // --- non-triggers: prose about committing is data, not code ---
+    ["heredoc prose about git commit", `python3 - <<'PY'\ns = "never commit it"\nprint(s)\nPY\n`, null],
+    ["quoted prose", `grep -n "do not commit" README.md`, null],
+    ["comment mentioning it", `ls # before you git commit something\n`, null],
     ["not a commit", `git push origin main`, null],
-    ["amend --no-edit", `git commit --amend --no-edit`, null],
-    ["-F file", `git commit -F msg.txt`, null],
-    ["git -C path commit", `git -C /tmp/repo commit -m "x"`, `git -C /tmp/repo commit -m "x\n\n${T}"`],
-    ["chained after a check", `npm test && git commit -m "x"`, `npm test && git commit -m "x\n\n${T}"`],
     ["earlier -m is not this commit's", `grep -m 1 "git commit" f && git commit -m "real"`,
-      `grep -m 1 "git commit" f && git commit -m "real\n\n${T}"`],
+      `grep -m 1 "git commit" f && git commit -m "real" ${T}`],
+    // --- idempotence at the command level ---
+    ["already passes --trailer", `git commit -m x --trailer "Co-Authored-By: Someone <a@b>"`, null],
+    ["a different --trailer is not ours", `git commit -m x --trailer "Task: 42"`,
+      `git commit -m x --trailer "Task: 42" ${T}`],
   ];
 
   let failed = 0;
@@ -278,21 +317,39 @@ function selfTest(): number {
       console.log(`FAIL  ${name}\n  want: ${JSON.stringify(want)}\n  got:  ${JSON.stringify(got)}`);
       continue;
     }
-    // A patch that breaks the shell parse is worse than no patch. Only check what we changed.
     if (got !== null) {
-      try {
-        execFileSync("bash", ["-n", "-c", got], { stdio: "pipe" });
-      } catch {
-        failed++;
-        console.log(`FAIL  ${name}: patched command does not parse\n  ${JSON.stringify(got)}`);
-        continue;
-      }
-      // And confirm git would actually see the trailer on the last -m / heredoc body.
-      if (!got.includes(T)) { failed++; console.log(`FAIL  ${name}: trailer missing`); continue; }
+      try { execFileSync("bash", ["-n", "-c", got], { stdio: "pipe" }); }
+      catch { failed++; console.log(`FAIL  ${name}: patched command does not parse\n  ${JSON.stringify(got)}`); continue; }
     }
     console.log(`ok    ${name}`);
   }
-  console.log(failed === 0 ? `\nall ${cases.length} cases pass` : `\n${failed}/${cases.length} FAILED`);
+
+  // --- outcome layer: does the trailer actually reach git? ---
+  const TAIL = `Co-Authored-By: ${M} <${TRAILER_EMAIL}>`;
+  const patch = (c: string) => patchCommitCommand(c, M) ?? c;
+  // `prepare` writes into the SAME repo the command will run in — a helper that staged a message in a
+  // second repository would test nothing and look like it did.
+  const want = (name: string, command: string, prepare?: (repo: string) => void, expect = 1) => {
+    const repo = scratchRepo();
+    prepare?.(repo);
+    const r = trailersAfter(repo, patch(command));
+    if (r.count !== expect) {
+      failed++;
+      console.log(`FAIL  git: ${name}\n  expected ${expect} trailer(s), got ${r.count}  ${r.err}`);
+    } else console.log(`ok    git: ${name} (${r.count} trailer)`);
+  };
+
+  want("-m reaches git", `git commit -m "subject"`);
+  want("-F file reaches git", `git commit -F msg.txt`,
+    (repo) => writeFileSync(join(repo, "msg.txt"), "subject\n\nbody\n"));
+  want("heredoc reaches git", `git commit -q -F - <<'MSG'\nsubject\nbody\nMSG`);
+  want("amend keeps one trailer", `git commit -m "first" && git commit --amend --no-edit`);
+  // The check the whole rewrite rests on, run rather than asserted: a message that ALREADY carries
+  // the identical trailer must come out with one copy, not two.
+  want("no duplicate on a stamped message", `git commit -F m2.txt`,
+    (repo) => writeFileSync(join(repo, "m2.txt"), `subject\n\nbody\n\n${TAIL}\n`));
+
+  console.log(failed === 0 ? `\nall ${cases.length + 5} cases pass` : `\n${failed} FAILED`);
   return failed === 0 ? 0 : 1;
 }
 

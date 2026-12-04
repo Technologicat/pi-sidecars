@@ -60,25 +60,37 @@ npx tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution n
 
 ### `co-author.ts` — stamp the model that wrote the commit
 
-Appends a `Co-Authored-By:` trailer naming the current model to a `git commit` message, by patching
-the `bash` tool call's arguments before the command runs.
+Appends `--trailer "Co-Authored-By: <model> <noreply@localhost>"` to the `git commit` invocation in a
+`bash` tool call before it runs, and lets **git** place the trailer.
 
 The full why is in the file's header; in short, a git hook cannot do this job. pi exports `PI_*` into
 every shell it spawns, *including* the user's `!` commands, so an env-gated hook would refuse a human
 commit exactly as readily as an agent's — and a hook could not name the model anyway, which is the
 part worth recording. The harness is a tool; the model is the author.
 
-Two properties worth preserving if you edit it. It decides what counts as a commit by looking only at
-executable text — quoted string bodies, heredoc bodies and `#` comments are masked out first, so a
-script that merely *mentions* committing is left alone. And it fails closed: when in doubt it stamps
-nothing, because a missing trailer is cosmetic while injected text in someone's unrelated command is
-corruption of their program.
+Why a flag instead of editing the message: the first version found the message text and inserted the
+trailer block itself. That needed a quote scanner, a shell-data mask, a rule for which heredoc belonged
+to which commit — and it still left message sources unattributed, because there was no message text in
+the command to edit (`-F FILE`, `--amend --no-edit`, an editor). `git commit --trailer` (git ≥ 2.22)
+hands placement to `interpret-trailers`, which knows the blank line, the ordering below existing
+trailers, and dedup against a trailer already present. Coverage became "every way git can be told to
+commit", the parser was deleted, and what remains is only what git cannot know from a string: which
+command is a commit, and where its argument list ends.
 
-One limit, recorded rather than hidden: the message has to be somewhere the extension can find it —
-`-m`/`--message` or a heredoc today, so `git commit -F FILE` lands **unattributed** (pi-xray `6525745`
-is one). The fix is `git commit --trailer`, which widens coverage to every message source *and*
-deletes the parser, and which git dedups against a trailer that is already there; it is filed in
-`DEFERRED.md` with that safety check already done.
+Two properties worth preserving if you edit it. It decides what counts as a commit by looking only at
+executable text — quoted bodies, heredoc bodies and `#` comments are masked out first, so a script that
+merely *mentions* committing is left alone (not theoretical: an early version injected a trailer into
+someone's Python payload). And it fails closed: when in doubt it stamps nothing, because a missing
+trailer is cosmetic while injected text in someone's unrelated command corrupts their program.
+
+The self-test runs two layers. Placement is checked against expected strings and `bash -n`; then five
+cases run the patched command in a scratch repo and read `git log`, so a stamp that never arrives is a
+*failure* rather than a clean run. Text-level assertions cannot see a missing stamp — pi-xray `6525745`
+is the commit that proved it — and the outcome layer caught a bug in its own harness within a minute of
+existing.
+
+Requires git ≥ 2.22. On an older git the commit fails with an unknown-option error, which is the
+acceptable direction: visible, rather than quietly uncredited.
 
 The display names of models live in a small table in that file, because pi reports only the alias an
 endpoint is served under (`flash-next`) — a label on a LAN port, not the model in it — and the author

@@ -1,0 +1,38 @@
+name: self-test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  co-author:
+    strategy:
+      fail-fast: false
+      # Node >= 22.6 for the type stripping that lets `node extensions/co-author.ts` run a .ts file
+      # directly. 20 would need a transpile step, which is not worth adding to a two-file repo.
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [22, 24]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # The self-test has two layers on purpose: placement (string + `bash -n`) and outcome (run the
+      # patched command in a scratch repo, then read `git log`). The outcome layer is what detects a
+      # stamp that silently never arrives, and it needs bash and git — probed, not assumed, so a
+      # runner without them prints a SKIP naming the unverified claim instead of crashing.
+      #
+      # windows-latest matters most here: the patcher targets bash syntax, because pi runs shell
+      # commands through bash.exe on Windows, so this is the environment where that assumption gets
+      # tested rather than asserted. The bug this caught in the field — an option-offset error that
+      # dropped the flag at the end of the line whenever the commit was not near index 0 — was
+      # invisible to every short test case, which is why the corpus keeps a long-prefixed shape.
+      - name: Self-test
+        shell: bash
+        run: node extensions/co-author.ts

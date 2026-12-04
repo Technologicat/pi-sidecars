@@ -99,7 +99,7 @@ const DATA_NEWLINE = "\u0001";
  *
  *  A scanner, not a parser: `$'...'`, nesting inside `$( )`, and `#` only at a word boundary are not
  *  modelled. Every approximation errs toward masking more, which can only skip a stamp. */
-function maskData(cmd: string): string {
+export function maskData(cmd: string): string {
   const out = cmd.split("");
   const blank = (from: number, to: number) => {
     for (let i = Math.max(from, 0); i < Math.min(to, out.length); i++) {
@@ -141,8 +141,12 @@ function maskData(cmd: string): string {
 }
 
 /** Position of the last `git ... commit` in executable code (pass the mask), or -1. */
-function commitToken(masked: string): number {
-  const re = /\bgit\b[^\n]*\bcommit\b/g;
+export function commitToken(masked: string): number {
+  // The character class is the whole trick: `git` and `commit` must be in the SAME command, with no
+  // separator between them. `git add -A && git commit -m x` otherwise matches from the first `git`,
+  // and the returned index then belongs to `git add` — so the flag lands there, and `git add` has no
+  // --trailer. Excluding ; | & (and newlines) makes the match start at the git that owns the commit.
+  const re = /\bgit\b[^\n;|&]*\bcommit\b/g;
   let found = -1;
   let m: RegExpExecArray | null;
   while ((m = re.exec(masked)) !== null) found = m.index;
@@ -158,7 +162,7 @@ function commitToken(masked: string): number {
  * came from inside quoted data are `DATA_NEWLINE` by now and therefore cannot cut the scan — which is
  * the whole reason that placeholder exists.
  */
-function argEnd(masked: string, from: number): number {
+export function argEnd(masked: string, from: number): number {
   const lineEnd = (() => {
     const nl = masked.indexOf("\n", from);
     return nl < 0 ? masked.length : nl;
@@ -166,7 +170,11 @@ function argEnd(masked: string, from: number): number {
   // `)` and `>` are boundaries too, and the subshell one is not academic: `(git commit -m x)` would
   // otherwise get the flag appended *after* the closing paren, where it belongs to no git at all.
   const re = /&&|\|\||[;|&)>]|<</g;
-  re.lastIndex = from;
+  // Search the slice, do NOT also set lastIndex: the slice already starts at `from`, so setting
+  // lastIndex=from on top of it skips `from` characters *into the slice* — which for any command
+  // where the commit sits far from the start means "no separator found", and the flag lands at the
+  // end of the line. That is the bug this comment marks: it shipped, and it stamped nothing, because
+  // every test up to then wrote `git commit …` at index 0, where the two offsets coincide.
   const m = re.exec(masked.slice(from, lineEnd));
   return m ? from + m.index : lineEnd;
 }
@@ -318,14 +326,36 @@ function selfTest(): number {
     ["already passes --trailer", `git commit -m x --trailer "Co-Authored-By: Someone <a@b>"`, null],
     ["a different --trailer is not ours", `git commit -m x --trailer "Task: 42"`,
       `git commit -m x --trailer "Task: 42" ${T}`],
+
+    // The regression, and the class of shape real agent commands have: the commit is nowhere near
+    // index 0 — it follows a `cd`, a heredoc payload, and a quoted message with newlines in it. The
+    // argEnd offset bug survived 26 cases precisely because none of them looked like this.
+    ["commit after a long payload", `cd /tmp/very/long/path/to/a/repository && python3 - <<'PY'
+print("a line")
+print("another line")
+PY
+git add -A && git commit -q -m "subject
+
+body text spanning lines" && timeout 60 git push -q origin main && echo "PUSHED"
+`,
+      `cd /tmp/very/long/path/to/a/repository && python3 - <<'PY'
+print("a line")
+print("another line")
+PY
+git add -A && git commit -q -m "subject
+
+body text spanning lines" ${T} && timeout 60 git push -q origin main && echo "PUSHED"
+`],
+    ["commit after a long single-quoted payload", `echo "${'x'.repeat(400)}" && git commit -m y`,
+      `echo "${"x".repeat(400)}" && git commit -m y ${T}`],
   ];
 
   let failed = 0;
-  for (const [name, input, want] of cases) {
+  for (const [name, input, wantOut] of cases) {   // `wantOut`, not `want`: the git-level helper below is `want`
     const got = patchCommitCommand(input, M);
-    if (got !== want) {
+    if (got !== wantOut) {
       failed++;
-      console.log(`FAIL  ${name}\n  want: ${JSON.stringify(want)}\n  got:  ${JSON.stringify(got)}`);
+      console.log(`FAIL  ${name}\n  want: ${JSON.stringify(wantOut)}\n  got:  ${JSON.stringify(got)}`);
       continue;
     }
     if (got !== null && HAVE_BASH) {
@@ -347,10 +377,12 @@ function selfTest(): number {
 
   // `prepare` writes into the SAME repo the command will run in — a helper that staged a message in a
   // second repository would test nothing and look like it did.
-  const want = (name: string, command: string, prepare?: (repo: string) => void, expect = 1) => {
+  // `command` may be a function of the repo, for cases whose command has to name the repository it
+  // runs in — which is exactly the shape that broke: a `cd`, then staging, then the commit, then more.
+  const want = (name: string, command: string | ((repo: string) => string), prepare?: (repo: string) => void, expect = 1) => {
     const repo = scratchRepo();
     prepare?.(repo);
-    const r = trailersAfter(repo, patch(command));
+    const r = trailersAfter(repo, patch(typeof command === "function" ? command(repo) : command));
     if (r.count !== expect) {
       failed++;
       console.log(`FAIL  git: ${name}\n  expected ${expect} trailer(s), got ${r.count}  ${r.err}`);
@@ -366,6 +398,10 @@ function selfTest(): number {
   // the identical trailer must come out with one copy, not two.
   want("no duplicate on a stamped message", `git commit -F m2.txt`,
     (repo) => writeFileSync(join(repo, "m2.txt"), `subject\n\nbody\n\n${TAIL}\n`));
+  // The shape that shipped broken: staging, committing and a follow-on command, so the commit is
+  // neither the first thing on the line nor the last. Asserted at git level, because that is the
+  // only level where "the flag drifted to the end of the line" shows up as a missing author.
+  want("cd + add + commit + push + echo", (repo) => `cd ${repo} && git add -A && git commit -q -m "subject" && git status --short && echo DONE`);
 
   console.log(failed === 0 ? `\nall ${cases.length + 5} cases pass` : `\n${failed} FAILED`);
   return failed === 0 ? 0 : 1;

@@ -89,6 +89,16 @@ cases run the patched command in a scratch repo and read `git log`, so a stamp t
 is the commit that proved it — and the outcome layer caught a bug in its own harness within a minute of
 existing.
 
+One field bug, recorded because of what it taught about test corpora. The first version of the
+flag-inserting code computed the argument boundary with both a `lastIndex` *and* a pre-sliced string,
+so the two offsets stacked and the separator scan ran off the end — the flag landed at the end of the
+shell line, after whatever command came last, and no commit got a trailer. Every test passed, because
+every test wrote `git commit …` near index 0, where the offsets coincide. The corpus now keeps a case
+whose commit follows a `cd`, a heredoc payload and a multi-line quoted message, plus a git-level run of
+that same shape: **tests have to resemble the real invocation, not the minimal one.** A companion bug
+sat behind it — matching `git … commit` across a `&&` made the matcher return the `git` of `git add`,
+which would have put the option into `git add` once the first bug was fixed.
+
 Requires git ≥ 2.22. On an older git the commit fails with an unknown-option error, which is the
 acceptable direction: visible, rather than quietly uncredited.
 

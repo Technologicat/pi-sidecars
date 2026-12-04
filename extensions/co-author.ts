@@ -250,7 +250,18 @@ export default function (pi: ExtensionAPI) {
       6525745) and found no author in it. Text-level tests cannot see a missing stamp.
 
    Keep the pi import type-only so this file stays runnable without resolving pi's package.
+
+   `bash` and `git` are probed, not assumed. On a Windows box without Git Bash the placement cases
+   still run — they are the ones that matter to the patcher — and the two layers that shell out report
+   a skip rather than crashing the run, because a test suite that dies on a missing binary gets
+   deleted rather than fixed.
    -------------------------------------------------------------------------------- */
+
+function have(cmd: string): boolean {
+  try { execFileSync(cmd, ["--version"], { stdio: "ignore" }); return true; } catch { return false; }
+}
+const HAVE_BASH = have("bash");
+const HAVE_GIT = have("git");
 
 /** A scratch repo with one commit staged for action; caller runs commands with cwd = repo. */
 function scratchRepo(): string {
@@ -317,7 +328,7 @@ function selfTest(): number {
       console.log(`FAIL  ${name}\n  want: ${JSON.stringify(want)}\n  got:  ${JSON.stringify(got)}`);
       continue;
     }
-    if (got !== null) {
+    if (got !== null && HAVE_BASH) {
       try { execFileSync("bash", ["-n", "-c", got], { stdio: "pipe" }); }
       catch { failed++; console.log(`FAIL  ${name}: patched command does not parse\n  ${JSON.stringify(got)}`); continue; }
     }
@@ -327,6 +338,13 @@ function selfTest(): number {
   // --- outcome layer: does the trailer actually reach git? ---
   const TAIL = `Co-Authored-By: ${M} <${TRAILER_EMAIL}>`;
   const patch = (c: string) => patchCommitCommand(c, M) ?? c;
+  if (!HAVE_BASH || !HAVE_GIT) {
+    console.log(`\nSKIP  git outcome layer (${HAVE_BASH ? "" : "bash "}${HAVE_GIT ? "" : "git "}not found) — `
+      + "placement cases ran; whether the trailer reaches git is unverified on this machine.");
+    console.log(failed === 0 ? `all ${cases.length} placement cases pass` : `${failed} FAILED`);
+    return failed === 0 ? 0 : 1;
+  }
+
   // `prepare` writes into the SAME repo the command will run in — a helper that staged a message in a
   // second repository would test nothing and look like it did.
   const want = (name: string, command: string, prepare?: (repo: string) => void, expect = 1) => {

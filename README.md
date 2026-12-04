@@ -92,6 +92,15 @@ existing.
 Requires git ≥ 2.22. On an older git the commit fails with an unknown-option error, which is the
 acceptable direction: visible, rather than quietly uncredited.
 
+**Windows.** The parser matches bash syntax, and that is the right target rather than an oversight: pi
+runs shell commands through `bash.exe` on Windows, so a commit *inside pi* is a bash command there too.
+The 1.8.0 `commandTransport: "env"` change moves *how* the command reaches bash (an environment
+variable instead of an argument) without changing its syntax, and the extension patches the tool call's
+argument before that — so it is unaffected. The self-test probes for `bash` and `git`: without them the
+placement cases still run and the git outcome layer prints a skip naming what went unverified, instead
+of crashing on a missing binary. `install.sh` is bash; a Windows installer would be a `.ps1` written
+without a machine to test it on.
+
 The display names of models live in a small table in that file, because pi reports only the alias an
 endpoint is served under (`flash-next`) — a label on a LAN port, not the model in it — and the author
 of a commit is the model.

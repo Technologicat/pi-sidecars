@@ -67,6 +67,13 @@ npx tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution n
 Appends `--trailer "Co-Authored-By: <model> <noreply@localhost>"` to the `git commit` invocation in a
 `bash` tool call before it runs, and lets **git** place the trailer.
 
+It matches the **subcommand**, not the word: `commit` has to be git's first non-option token, and `git` has
+to be a whole token (a path like `/usr/bin/git` counts). So `git merge --no-commit`, `git commit-tree`,
+`git log --grep=commit` and `git --help commit` are handed to git untouched — a `--trailer` on any of those
+is an error exit, not a no-op, and `merge` has no such option on any git version. The earlier match tested
+"this command mentions commit", which is a different predicate: `-` is a non-word character, so `commit` fit
+inside `--no-commit`, and a real `git merge --no-commit --no-ff` died on `unknown option 'trailer'`.
+
 The full why is in the file's header; in short, a git hook cannot do this job. pi exports `PI_*` into
 every shell it spawns, *including* the user's `!` commands, so an env-gated hook would refuse a human
 commit exactly as readily as an agent's — and a hook could not name the model anyway, which is the

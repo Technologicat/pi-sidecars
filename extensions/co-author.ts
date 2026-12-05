@@ -40,6 +40,10 @@
  *   comments are blanked first, so prose *about* committing cannot fire it. The mask is not
  *   ornament: before it existed, a `python3 - <<'PY'` payload whose *string* said "never commit it"
  *   got a trailer injected into someone's Python script.
+ * - **The subcommand, not the word.** `commit` must be git's first non-option token, so `git merge
+ *   --no-commit`, `git commit-tree` and `git log --grep=commit` are left alone. The earlier loose match
+ *   injected `--trailer` into a real `git merge --no-commit --no-ff`, which is not a missing stamp but a
+ *   command that fails — `merge` has no `--trailer`, on any git version.
  * - **"Which invocation?"** The last `git … commit` in code. The flag goes at the end of *that*
  *   invocation's argument list, not at the end of the shell line: the scan stops at an unquoted `&&`,
  *   `||`, `;`, `|`, `&`, `<<`, or a real newline. `git commit -m x && git push` must not turn into
@@ -141,11 +145,68 @@ export function maskData(cmd: string): string {
 }
 
 /** Position of the last `git ... commit` in executable code (pass the mask), or -1. */
+/** git options that may sit *before* the subcommand and consume a separate value token. Anything else
+ *  beginning with `-` is assumed valueless. A wrong guess in this direction costs a missing stamp; the
+ *  opposite guess would consume the subcommand and cost a missing stamp too — which is the only failure
+ *  mode this file permits, as opposed to the one `commitTokens` used to have. */
+const GIT_OPT_WITH_VALUE = new Set([
+  "-C", "-c", "--exec-path", "--git-dir", "--html-dir", "--work-tree", "--namespace", "--config-env",
+]);
+
+/**
+ * Is the `git` starting at `gitIdx` invoked as `git commit`?
+ *
+ * The subcommand is git's first non-option token, so that is what this decides on — scanning past global
+ * options (with their arity) up to it. It is deliberately not a search for the word `commit`.
+ *
+ * The looser form this replaces, /\bgit\b[^\n;|&]*\bcommit\b/, treated "this command mentions commit" as
+ * "this command is a commit". It is not the same predicate, and `-` is a non-word character, so
+ * `\bcommit\b` fits inside `--no-commit`: `git merge --no-commit --no-ff other` matched, and the flag
+ * landed on a `git merge` that has no `--trailer` at all. `git commit-tree` and `git log --grep=commit`
+ * matched for the same reason. The merge case is the one that bites: not a missing stamp but
+ * `error: unknown option 'trailer'`, and a merge that does not happen. Hit live on 2026-12-04.
+ */
+function isCommitInvocation(masked: string, gitIdx: number): boolean {
+  const re = /\s+([^\s]+)/g;
+  re.lastIndex = gitIdx + 3;                       // just past the word `git`
+  let prevEnd = re.lastIndex;
+  let skipValue = false;
+  for (let m = re.exec(masked); m; m = re.exec(masked)) {
+    // A real newline means this invocation ended; the next token belongs to another command. Quoted
+    // newlines are DATA_NEWLINE by now, so they cannot cut here.
+    if (masked.slice(prevEnd, m.index).includes("\n")) return false;
+    prevEnd = m.index + m[0].length;
+    const tok = m[1];
+    if (/^[;|&()]/.test(tok)) return false;        // boundary before any subcommand: nothing to stamp
+    if (skipValue) { skipValue = false; continue; }
+    if (tok === "--help" || tok === "-h") return false;   // `git --help commit` documents, does not commit
+    if (GIT_OPT_WITH_VALUE.has(tok)) { skipValue = true; continue; }
+    if (tok.startsWith("-")) continue;             // includes the attached-value forms (--git-dir=…)
+    return tok === "commit";
+  }
+  return false;
+}
+
+/**
+ * Every `git` that is an invocation — a whole token, optionally a path — followed by `commit`.
+ *
+ * Note what `\bgit\b` would have matched and this does not: the `git` inside `--git-dir=` and inside
+ * `.git`. With a permissive subcommand test those became insertion points too, and one
+ * `git --git-dir=/r/.git commit -m x` collected three `--trailer` flags — the same class of error one
+ * level deeper, which is the lesson worth keeping: a boundary defined by punctuation is a boundary only
+ * where the punctuation is not part of the syntax. Hence a token rule: start of line or a command
+ * separator, an optional path prefix ending in `/`, then `git`, then whitespace or a separator.
+ * `gitk` and `legit` are excluded; `/usr/bin/git commit` still counts, because declining to stamp an
+ * absolute path would be a silent coverage loss rather than a safety gain.
+ */
 export function commitTokens(masked: string): number[] {
-  const re = /\bgit\b[^\n;|&]*\bcommit\b/g;
   const out: number[] = [];
+  const re = /(^|[\s;|&(])(?:[^\s]*\/)?git(?=[\s;|&)]|$)/g;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(masked)) !== null) out.push(m.index);
+  while ((m = re.exec(masked)) !== null) {
+    const gitIdx = m.index + m[1].length;
+    if (isCommitInvocation(masked, gitIdx)) out.push(gitIdx);
+  }
   return out;
 }
 
@@ -365,6 +426,22 @@ function selfTest(): number {
     ["heredoc prose about git commit", `python3 - <<'PY'\ns = "never commit it"\nprint(s)\nPY\n`, null],
     ["quoted prose", `grep -n "do not commit" README.md`, null],
     ["comment mentioning it", `ls # before you git commit something\n`, null],
+    // The false positives of the old "mentions commit" match. Each is a command that must be handed to
+    // git exactly as typed, because a `--trailer` on any of them is an error exit rather than a no-op.
+    ["merge --no-commit is not a commit", `git merge --no-commit --no-ff other`, null],
+    ["commit-tree is not `commit`", `git commit-tree HEAD^{tree} -m x`, null],
+    ["--grep=commit is a search, not a commit", `git log --grep=commit --oneline`, null],
+    ["--help commit documents, does not commit", `git --help commit`, null],
+    ["rebase is not a commit", `git rebase -i HEAD~2`, null],
+    // Global options before the subcommand still count as commits — the arity table exists so these do
+    // not regress into "no stamp" while the false positives above are being closed.
+    ["global -c before commit", `git -c user.name=x commit -m "x"`, `git -c user.name=x commit -m "x" ${T}`],
+    ["--git-dir= attached-value form", `git --git-dir=/r/.git commit -m "x"`, `git --git-dir=/r/.git commit -m "x" ${T}`],
+    ["-C and -c together", `git -C /r -c user.email=a@b commit -q -m "x"`, `git -C /r -c user.email=a@b commit -q -m "x" ${T}`],
+    ["chained: the merge is skipped, the commit is stamped", `git merge --no-commit other && git commit -m "x"`,
+      `git merge --no-commit other && git commit -m "x" ${T}`],
+    ["absolute git path still counts", `/usr/bin/git commit -m "x"`, `/usr/bin/git commit -m "x" ${T}`],
+    ["gitk and legit are not git", `gitk --repo . && legit commit -m x`, null],
     ["not a commit", `git push origin main`, null],
     ["earlier -m is not this commit's", `grep -m 1 "git commit" f && git commit -m "real"`,
       `grep -m 1 "git commit" f && git commit -m "real" ${T}`],

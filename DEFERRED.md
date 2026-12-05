@@ -15,3 +15,9 @@ reading the code rather than by looking at what actually gets typed. Cheap fix: 
 bash commands from session files with `pi-xray`'s `pi-transcript` (it already walks tool calls) and
 assert every extracted command parses after patching, without asserting stamps for them. Priced at a
 small script plus a fixture file; unverified whether the corpus is big enough to be worth pinning.
+
+**Constraint (owner, 2026-12-04): `poseman` sessions are not a source.** Mine `pi-tps`, `pi-xray`,
+`raven` and artifact-work sessions — safe topics, and the command shapes are just as gnarly there.
+Filter by which session a line came from, not by how clean the extracted line looks: an extracted
+`git commit -m` line reads innocuously while the message body beside it does not. Keep the corpus to
+command strings rather than message bodies, which is also the smaller and more useful fixture.

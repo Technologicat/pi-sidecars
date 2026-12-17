@@ -4,6 +4,8 @@ Personal [pi](https://pi.dev) extensions: the ones that change how pi behaves fo
 small and too opinionated to be a project of their own. Not a fork of anything, not a package — pi
 loads extension files straight from `~/.pi/agent/extensions/`, so installing one is a symlink.
 
+For my stance on AI contributions, see the [collaboration guidelines](https://github.com/Technologicat/substrate-independent/blob/main/collaboration.md).
+
 ## Runtime
 
 These extensions load inside pi, so pi's floor is theirs: **Node ≥ 22.19** (`engines.node` in pi 1.8.0). The self-tests also need Node's unflagged TypeScript type stripping to run a `.ts` file directly, which every CI leg exercises — the floor is demonstrated on Linux, macOS and Windows rather than asserted from a changelog.
